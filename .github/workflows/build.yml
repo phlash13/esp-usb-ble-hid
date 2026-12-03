@@ -1,10 +1,6 @@
 name: Build
 
 on:
-  pull_request:
-  push:
-    branches:
-      - feature/dual-stadia-controllers
   workflow_dispatch:
 
 env:
