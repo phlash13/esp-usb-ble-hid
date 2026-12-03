@@ -1,7 +1,9 @@
 name: Build
 
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - validation/dual-hid-build
 
 env:
   APP_NAME: 'ESP USB BLE HID'
@@ -26,9 +28,23 @@ jobs:
         target: ${{ env.IDF_TARGET }}
         path: '.'
 
-    # Informational: the delta step rebuilds the BASE ref with this workflow's
-    # IDF, so a base that predates an IDF bump (e.g. main on v5.5 vs v6.1 here)
-    # cannot build. The "Build main" step above is the correctness gate.
+    - name: Upload firmware outputs
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: firmware-esp32s3-${{ github.sha }}
+        path: |
+          build/*.bin
+          build/*.elf
+          build/bootloader/bootloader.bin
+          build/partition_table/partition-table.bin
+          build/flasher_args.json
+          build/flash_args
+        if-no-files-found: error
+        retention-days: 14
+
+    # Informational only: this compares size against the base ref. The firmware
+    # compilation above is the correctness gate.
     - name: Determine Size Delta
       continue-on-error: true
       uses: esp-cpp/esp-idf-size-delta@v1
