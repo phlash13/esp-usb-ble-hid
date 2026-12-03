@@ -1,6 +1,11 @@
 name: Build
 
-on: [pull_request]
+on:
+  pull_request:
+  push:
+    branches:
+      - feature/dual-stadia-controllers
+  workflow_dispatch:
 
 env:
   APP_NAME: 'ESP USB BLE HID'
