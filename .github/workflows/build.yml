@@ -1,6 +1,7 @@
 name: Build
 
-on: [pull_request]
+on:
+  workflow_dispatch:
 
 env:
   APP_NAME: 'ESP USB BLE HID'

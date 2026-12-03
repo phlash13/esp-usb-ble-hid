@@ -27,6 +27,7 @@ static espp::Logger logger({.tag = "USB", .level = espp::Logger::Verbosity::INFO
 
 static std::unique_ptr<espp::UsbDevice> usb;
 static std::shared_ptr<espp::SwitchPro> controller;
+static std::shared_ptr<espp::SwitchPro> controller2;
 static device_config::UsbController personality{device_config::UsbController::SwitchPro};
 static std::atomic<bool> mounted{false};
 // The Switch sometimes drops the device without a new bus transaction (e.g.
@@ -64,6 +65,7 @@ static constexpr int64_t kXinputStallUs = 250 * 1000;
 // write_hid_report() is never called from the TinyUSB task (where waiting for
 // the endpoint to drain would deadlock).
 struct OutReport {
+  uint8_t instance{0};
   uint8_t id{0};
   std::vector<uint8_t> data;
 };
@@ -72,12 +74,12 @@ static std::mutex hid_tx_mutex;
 static std::condition_variable hid_tx_cv;
 static std::unique_ptr<espp::Task> hid_sender_task;
 
-static void enqueue_hid(espp::SwitchPro::ReportData rd) {
+static void enqueue_hid(espp::SwitchPro::ReportData rd, uint8_t instance = 0) {
   {
     std::lock_guard<std::mutex> lock(hid_tx_mutex);
     // cap the queue so a misbehaving host cannot grow it without bound
     if (hid_tx_queue.size() < 16)
-      hid_tx_queue.push_back({rd.first, std::move(rd.second)});
+      hid_tx_queue.push_back({instance, rd.first, std::move(rd.second)});
   }
   hid_tx_cv.notify_one();
 }
@@ -117,14 +119,21 @@ static bool hid_sender_fn(std::mutex &, std::condition_variable &) {
   std::error_code ec;
   if (have) {
     // a handshake reply: this is our own task, so retry until the endpoint frees
-    for (int i = 0; i < 20 && !usb->write_hid_report(rep.id, rep.data, ec); ++i)
+    for (int i = 0; i < 20 && !usb->write_hid_report(rep.instance, rep.id, rep.data, ec); ++i)
       std::this_thread::sleep_for(1ms);
-  } else if (personality == device_config::UsbController::SwitchPro && controller &&
-             controller->is_ready()) {
-    const auto report = controller->get_input_report();
-    if (!report.empty() &&
-        usb->write_hid_report(controller->input_report_id(), report, ec)) // best-effort
-      hid_reports_sent.fetch_add(1);
+  } else if (personality == device_config::UsbController::SwitchPro) {
+    // Each HID interface has its own Switch Pro protocol engine and endpoint.
+    // Send independently so neither player's polling state blocks the other.
+    if (controller && controller->is_ready()) {
+      const auto report = controller->get_input_report();
+      if (!report.empty() && usb->write_hid_report(0, controller->input_report_id(), report, ec))
+        hid_reports_sent.fetch_add(1);
+    }
+    if (controller2 && controller2->is_ready()) {
+      const auto report = controller2->get_input_report();
+      if (!report.empty() && usb->write_hid_report(1, controller2->input_report_id(), report, ec))
+        hid_reports_sent.fetch_add(1);
+    }
   } else if (personality == device_config::UsbController::Xbox360) {
     // the latest state, until the endpoint takes it (see the X-Input TX note)
     espp::xinput::GamepadState state;
@@ -254,6 +263,9 @@ bool usb_write_vendor(std::span<const uint8_t> frame) {
 bool start_usb(device_config::UsbController which, const std::shared_ptr<espp::SwitchPro> &ctrl) {
   controller = ctrl;
   personality = which;
+  controller2 = which == device_config::UsbController::SwitchPro
+                    ? std::make_shared<espp::SwitchPro>(espp::SwitchPro::Config{})
+                    : nullptr;
   const bool xbox = personality == device_config::UsbController::Xbox360;
 
   espp::UsbDevice::Config cfg;
@@ -323,6 +335,19 @@ bool start_usb(device_config::UsbController which, const std::shared_ptr<espp::S
         enqueue_hid(std::move(*reply));
     };
     cfg.hid = hid;
+
+    espp::UsbDevice::HidFunction hid2;
+    hid2.interface_name = "Switch Pro Controller 2";
+    hid2.report_descriptor = controller2->get_report_descriptor();
+    hid2.has_out_endpoint = true;
+    hid2.poll_interval_ms = 8;
+    hid2.on_receive = [](std::span<const uint8_t> data) {
+      if (data.empty() || !controller2)
+        return;
+      if (auto reply = controller2->on_hid_report(data[0], data.data(), data.size()))
+        enqueue_hid(std::move(*reply), 1);
+    };
+    cfg.hid2 = hid2;
   }
 
 #if CONFIG_DONGLE_USB_VENDOR_INTERFACE
@@ -364,9 +389,13 @@ bool start_usb(device_config::UsbController which, const std::shared_ptr<espp::S
     ever_mounted.store(true);
     // Switch Pro: kick off the handshake, the controller proactively sends its
     // device-init (0x81) report (X-Input has no handshake)
-    if (personality == device_config::UsbController::SwitchPro && controller)
+    if (personality == device_config::UsbController::SwitchPro && controller) {
       if (auto init = controller->on_attach())
-        enqueue_hid(std::move(*init));
+        enqueue_hid(std::move(*init), 0);
+      if (controller2)
+        if (auto init = controller2->on_attach())
+          enqueue_hid(std::move(*init), 1);
+    }
     if (personality == device_config::UsbController::Xbox360) {
       // the (new) host starts from the current state, not from what the
       // previous one last took: a new generation, so an acknowledgment of a
